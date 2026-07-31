@@ -1,9 +1,15 @@
 const fs = require("fs");
+const os = require("os");
 const path = require("path");
 const { spawnSync } = require("child_process");
 
 const repoRoot = path.resolve(__dirname, "..", "..");
 const entry = path.join(repoRoot, "src", "wechat_decrypt_tool", "backend_entry.py");
+const venvPythonExecutable = path.join(
+  repoRoot,
+  ".venv",
+  process.platform === "win32" ? "Scripts/python.exe" : "bin/python",
+);
 
 const distDir = path.join(repoRoot, "desktop", "resources", "backend");
 const workDir = path.join(repoRoot, "desktop", "build", "pyinstaller");
@@ -264,6 +270,7 @@ function prepareRuntimeNativeDir(sourceDir, destinationDir) {
       const relative = path.relative(sourceDir, sourcePath);
       if (!relative) return true;
       const name = path.basename(relative);
+      if (/^wce_integrity.*\.pyd$/i.test(name) && name.toLowerCase() !== "wce_integrity.pyd") return false;
       return !NATIVE_CORE_FILE_NAMES.has(name) && !LEGACY_WCDB_FILE_NAMES.has(name);
     },
   });
@@ -308,17 +315,22 @@ function validateRuntimeNativeHelpers(destinationDir, platform = process.platfor
 }
 
 function runIntegrityPreflight(env = process.env) {
+  if (!fs.existsSync(venvPythonExecutable)) {
+    throw new Error(`Missing virtual environment Python: ${venvPythonExecutable}`);
+  }
   const result = spawnSync(
-    "uv",
+    venvPythonExecutable,
     [
-      "run",
-      "python",
       "-c",
       [
         "from wechat_decrypt_tool.export_integrity import load_wce_integrity_native",
         "w=load_wce_integrity_native()",
         "required=('chat','sns','records-project','records-generic','contacts')",
         "assert all(w.export_css(kind).strip() for kind in required)",
+        "css=w.export_css('chat')",
+        "compact=''.join(css.split())",
+        "assert '.wechat-voice-transcript' in css",
+        "assert '.wechat-voice-wrapper{display:flex;flex-direction:column' in compact",
         "assert callable(w.record_file) and callable(w.seal_export)",
       ].join(";"),
     ],
@@ -439,8 +451,6 @@ function main() {
   }
 
   const args = [
-    "run",
-    "pyinstaller",
     "--noconfirm",
     "--clean",
     "--name",
@@ -456,6 +466,14 @@ function main() {
     pyInstallerAddData(runtimeNativeDir, "wechat_decrypt_tool/native"),
     "--add-data",
     pyInstallerAddData(skillDir, "skills/wechat-mcp-copilot"),
+    "--collect-all",
+    "faster_whisper",
+    "--collect-all",
+    "ctranslate2",
+    "--collect-all",
+    "av",
+    "--collect-all",
+    "opencc",
     entry,
   ];
 
@@ -480,9 +498,57 @@ function main() {
     );
   }
 
-  const result = spawnSync("uv", args, { cwd: repoRoot, stdio: "inherit" });
+  const pyInstallerExecutable = path.join(
+    repoRoot,
+    ".venv",
+    process.platform === "win32" ? "Scripts/pyinstaller.exe" : "bin/pyinstaller",
+  );
+  if (!fs.existsSync(pyInstallerExecutable)) {
+    console.error(`Missing PyInstaller executable: ${pyInstallerExecutable}`);
+    process.exit(1);
+  }
+  const result = spawnSync(pyInstallerExecutable, args, { cwd: repoRoot, stdio: "inherit" });
   if ((result.status ?? 1) !== 0) {
     process.exit(result.status ?? 1);
+  }
+
+  const packagedBackend = path.join(
+    distDir,
+    process.platform === "win32" ? "wechat-backend.exe" : "wechat-backend",
+  );
+  const openccSmokeDir = fs.mkdtempSync(path.join(os.tmpdir(), "wda-opencc-smoke-"));
+  try {
+    const smokeEnv = { ...process.env, PYTHONPATH: "" };
+    delete smokeEnv.PYTHONHOME;
+    const smoke = spawnSync(packagedBackend, ["--smoke-opencc"], {
+      cwd: openccSmokeDir,
+      env: smokeEnv,
+      encoding: "utf8",
+      windowsHide: true,
+    });
+    if ((smoke.status ?? 1) !== 0) {
+      process.stderr.write(smoke.stderr || smoke.stdout || "Packaged OpenCC smoke test failed.\n");
+      process.exit(smoke.status ?? 1);
+    }
+    const outputLines = String(smoke.stdout || "").trim().split(/\r?\n/).filter(Boolean);
+    let payload;
+    try {
+      payload = JSON.parse(outputLines.at(-1) || "");
+    } catch {
+      console.error(`Packaged OpenCC smoke test returned invalid JSON: ${smoke.stdout || "<empty>"}`);
+      process.exit(1);
+    }
+    const expected = {
+      "繁體中文": "繁体中文",
+      "軟體與資料庫": "软体与资料库",
+    };
+    if (!payload.frozen || JSON.stringify(payload.results) !== JSON.stringify(expected)) {
+      console.error(`Packaged OpenCC smoke test returned an unexpected result: ${JSON.stringify(payload)}`);
+      process.exit(1);
+    }
+    console.log(`Packaged OpenCC smoke test passed: ${JSON.stringify(payload)}`);
+  } finally {
+    fs.rmSync(openccSmokeDir, { recursive: true, force: true });
   }
 
   // Keep native dependencies outside the onefile extraction directory so the

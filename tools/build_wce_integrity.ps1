@@ -63,7 +63,41 @@ if (-not (Test-Path $dll)) {
 }
 New-Item -ItemType Directory -Force $outDir | Out-Null
 $pyd = Join-Path $outDir 'wce_integrity.pyd'
-Copy-Item -Force $dll $pyd
+try {
+  Copy-Item -Force $dll $pyd
+} catch [System.IO.IOException] {
+  throw '标准 wce_integrity.pyd 正被运行中的后端占用。请仅停止本项目后端后重新构建。'
+}
 $artifactHash = (Get-FileHash -LiteralPath $pyd -Algorithm SHA256).Hash
 Write-Host "wce_integrity.pyd -> $pyd"
 Write-Host "SHA256: $artifactHash"
+
+$python = Join-Path $repo '.venv\Scripts\python.exe'
+if (-not (Test-Path -LiteralPath $python)) {
+  throw "未找到项目虚拟环境 Python：$python"
+}
+$previousPythonPath = $env:PYTHONPATH
+try {
+  $env:PYTHONPATH = Join-Path $repo 'src'
+  $preflightScript = @'
+from pathlib import Path
+
+from wechat_decrypt_tool.export_integrity import load_wce_integrity_native
+
+native = load_wce_integrity_native()
+css = native.export_css("chat")
+compact = "".join(css.split())
+expected = (Path.cwd() / "src" / "wechat_decrypt_tool" / "native" / "wce_integrity.pyd").resolve()
+actual = Path(native.__file__).resolve()
+assert actual == expected, f"loaded unexpected native module: {actual}"
+assert ".wechat-voice-transcript" in css
+assert ".wechat-voice-wrapper{display:flex;flex-direction:column" in compact
+print(f"wce_integrity loaded from: {native.__file__}")
+'@
+  $preflightScript | & $python -
+  if ($LASTEXITCODE -ne 0) {
+    throw "wce_integrity CSS 预检失败，退出码：$LASTEXITCODE"
+  }
+} finally {
+  $env:PYTHONPATH = $previousPythonPath
+}
